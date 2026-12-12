@@ -1,3 +1,10 @@
+# 2.1.0
+
+- Connect a signed-in TNAFlix session with a browser cookie jar or cookie mapping.
+- Read Watch Later, History, Liked Videos, Favorite Videos and playlist contents.
+- Browse subscriptions, including creator uploads and featured category feeds.
+- Separate private library requests from public media lookups and downloads.
+
 # 2.0.0
 
 Release 2.0.0

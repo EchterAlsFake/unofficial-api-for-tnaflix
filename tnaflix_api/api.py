@@ -10,6 +10,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
+from http.cookiejar import CookieJar
 from typing import AsyncGenerator, ClassVar
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 
@@ -25,6 +26,7 @@ from base_api import (
     RetryPolicy,
     ScrapeErrorContext,
     ScrapeResult,
+    ScrapeStream,
     default_on_error,
     is_resource_gone,
     make_iterator_config,
@@ -37,7 +39,7 @@ from base_api.modules.provider import download_errors, fetch_content, prepare_do
 from base_api.modules.static_functions import choose_quality_from_list, normalize_quality_value, str_to_bool
 from selectolax.lexbor import LexborHTMLParser
 
-from tnaflix_api.modules import consts
+from tnaflix_api.modules import account as library, consts
 from tnaflix_api.modules import errors as provider_errors
 from tnaflix_api.modules.consts import extractor_video_list, headers
 from tnaflix_api.modules.errors import DownloadFailed
@@ -49,7 +51,7 @@ HELPER_RETRY = RetryPolicy(max_attempts=4, base_delay=0.5, max_delay=8.0)
 _is_resource_gone = is_resource_gone
 on_error = default_on_error
 
-BASE_URL = "https://www.tnaflix.com"
+BASE_URL = library.ORIGIN
 
 
 async def get_html_content(core: BaseCore, url: str, *, owner=None) -> str:
@@ -631,15 +633,148 @@ class Channel(BaseProfileChannel):
         }
 
 
+@dataclass(slots=True, kw_only=True)
+class Category(BaseMedia):
+    """A public category with a path-based featured video feed."""
+
+    name: str = media_field("html")
+    thumbnail_url: str | None = None
+    loader_methods: ClassVar[dict[str, str]] = {"html": "_load_html"}
+
+    async def _load_html(self):
+        parser = LexborHTMLParser(await get_html_content(self.core, self.url, owner=self))
+        title = parser.css_first(".ph-title h2")
+        if not title or not parser.css_first('#subscribe-container[data-onload*="Subscribe.category"]'):
+            raise provider_errors.NotFound("TNAFlix category unavailable.")
+        return {"name": title.text(strip=True).removesuffix(" Porn")}
+
+    def videos(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None, *, start_page: int = 1,
+    ) -> ScrapeStream[Video]:
+        def page_url(page):
+            return self.url if page == 1 else f"{self.url}/featured/{page}"
+
+        return paginated_stream(
+            core=self.core, constructor=Video, page_url=page_url, pages=pages, start_page=start_page,
+            item_extractor=extractor_video_list, iterator_config=iterator_config,
+            page_info=lambda content, page, rows: linked_page(content, page, rows, page_url=page_url),
+        )
+
+
+def _account_video(*, core: library.AccountReader, **fields) -> Video:
+    return Video(core=core.core, **fields)
+
+
+def _account_creator(*, core: library.AccountReader, **fields) -> Profile | Channel | Category:
+    section = urlparse(fields["url"]).path.split("/")[1]
+    model = {"channel": Channel, "profile": Profile}.get(section, Category)
+    return model(core=core.core, **fields)
+
+
+def _account_stream(reader, url, constructor, extractor, pages, iterator_config, start_page):
+    def page_url(page):
+        return url if page == 1 else update_url_query(url, page=page)
+
+    return paginated_stream(
+        core=reader, constructor=constructor, page_url=page_url,
+        item_extractor=extractor, pages=pages, start_page=start_page, verify_first=True,
+        page_info=lambda content, page, rows: linked_page(content, page, rows, page_url=page_url),
+        iterator_config=iterator_config or make_iterator_config(load_specific_sources=()),
+    )
+
+
+@dataclass(kw_only=True, slots=True)
+class Playlist(BaseMedia):
+    """A playlist in the connected member's library."""
+
+    playlist_id: str
+    name: str
+    video_count: int | None
+
+    def videos(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None, *, start_page: int = 1,
+    ) -> ScrapeStream[Video]:
+        return _account_stream(self.core, self.url, _account_video, library.video_rows,
+                               pages, iterator_config, start_page)
+
+
+class Account:
+    """Read a signed-in TNAFlix library without changing the public client session."""
+
+    def __init__(self, core: BaseCore, cookies: library.SessionCookies):
+        self._reader = library.AccountReader(core, cookies)
+
+    async def verify_session(self) -> None:
+        content = await self._reader.fetch_text(BASE_URL + "/account/playlist/index")
+        library.account_section(content)
+
+    def copy_session_cookies(self) -> CookieJar:
+        return self._reader.copy_cookies()
+
+    def clear_session(self) -> None:
+        self._reader.clear_cookies()
+
+    def _videos(self, tab, pages, iterator_config, start_page):
+        return _account_stream(self._reader, f"{BASE_URL}/account/video/{tab}", _account_video,
+                               library.video_rows, pages, iterator_config, start_page)
+
+    def get_watch_later(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None, *, start_page: int = 1,
+    ) -> ScrapeStream[Video]:
+        return self._videos("watch-later", pages, iterator_config, start_page)
+
+    get_watch_later_videos = get_watch_later
+
+    def get_history(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None, *, start_page: int = 1,
+    ) -> ScrapeStream[Video]:
+        return self._videos("history", pages, iterator_config, start_page)
+
+    def get_liked_videos(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None, *, start_page: int = 1,
+    ) -> ScrapeStream[Video]:
+        return self._videos("liked", pages, iterator_config, start_page)
+
+    def get_favorites(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None, *, start_page: int = 1,
+    ) -> ScrapeStream[Video]:
+        return self._videos("favorite", pages, iterator_config, start_page)
+
+    get_favorite_videos = get_favorites
+
+    def get_playlists(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None, *, start_page: int = 1,
+    ) -> ScrapeStream[Playlist]:
+        return _account_stream(self._reader, BASE_URL + "/account/playlist/index", Playlist,
+                               library.playlist_rows, pages, iterator_config, start_page)
+
+    def get_subscriptions(
+        self, pages: int | str = 1, iterator_config: IteratorConfig | None = None, *, start_page: int = 1,
+    ) -> ScrapeStream[Profile | Channel | Category]:
+        return _account_stream(self._reader, BASE_URL + "/account/subscribed", _account_creator,
+                               library.subscription_rows, pages, iterator_config, start_page)
+
+
 class Client:
     def __init__(self, core: BaseCore | None = None):
         if core is None:
             core = BaseCore()
         self.core = core
+        self.account: Account | None = None
         self.core.initialize_session()
         self.core.session.headers.update(headers)
         self.helper = Helper(core=self.core, constructor=Video)
         logger.info("Client initialized")
+
+    def get_account(self, cookies: library.SessionCookies) -> Account:
+        self.account = Account(self.core, cookies)
+        return self.account
+
+    async def get_category(self, url: str, load_html: bool = True) -> Category:
+        category = Category(url=library.category_url(url), core=self.core)
+        if load_html:
+            await category.load_sources("html")
+        return category
 
     @staticmethod
     def _normalize_video_url(url: str, base_url: str = BASE_URL) -> str:
