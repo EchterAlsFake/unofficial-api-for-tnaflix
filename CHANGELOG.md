@@ -1,3 +1,8 @@
+# 2.2.0 — 2026-12-24
+
+- Read duration in seconds and keep the listing badge in `advertised_quality`. Recognize both thumbnail link layouts and skip incomplete links before filtering duplicates.
+- Requires `eaf-base-api>=5.1.0`.
+
 # 2.1.0
 
 - Connect a signed-in TNAFlix session with a browser cookie jar or cookie mapping.

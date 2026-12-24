@@ -89,6 +89,7 @@ class Video(BaseMedia):
     embed_url: str | None = media_field("html")
     direct_download_urls: dict[int, str] | None = media_field("html")
     video_qualities: list[int] | None = media_field("html")
+    advertised_quality: str | None = None
 
     loader_methods: ClassVar[dict[str, str]] = {"html": "_load_html"}
 

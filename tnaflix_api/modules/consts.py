@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from urllib.parse import urljoin
+from base_api import parse_duration
 from selectolax.lexbor import LexborHTMLParser
 
 headers = {
@@ -31,11 +32,10 @@ def extractor_video_list(html: str, base_url: str = "https://www.tnaflix.com") -
         video_id = card.attributes.get("data-vid")
         if not video_id or video_id in seen_ids:
             continue
-        seen_ids.add(video_id)
-
-        a_thumb = card.css_first("a.video-thumb, a.thumb")
-        if not a_thumb:
+        a_thumb = card.css_first("a.video-thumb[href], a.thumb[href]")
+        if not a_thumb or not a_thumb.attributes.get("href"):
             continue
+        seen_ids.add(video_id)
         video_url = urljoin(base_url, a_thumb.attributes.get("href", ""))
         trailer_url = a_thumb.attributes.get("data-trailer")
 
@@ -46,7 +46,8 @@ def extractor_video_list(html: str, base_url: str = "https://www.tnaflix.com") -
             if thumbnail_url and thumbnail_url.startswith("/"):
                 thumbnail_url = urljoin(base_url, thumbnail_url)
 
-        dur_node = card.css_first(".video-duration, .thumb-icon")
+        quality = card.css_first(".max-quality")
+        dur_node = card.css_first(".video-duration") or card.css_first(".thumb-icon:not(.max-quality)")
         duration = dur_node.text(strip=True) if dur_node else None
 
         title_node = card.css_first("a.video-title") or card.css_first(".video-title")
@@ -79,6 +80,10 @@ def extractor_video_list(html: str, base_url: str = "https://www.tnaflix.com") -
             "rating": rating,
             "rating_percent": rating,
         })
+        if (seconds := parse_duration(duration)) is not None:
+            videos[-1]["duration"] = seconds
+        if quality:
+            videos[-1]["advertised_quality"] = quality.text(strip=True)
 
 
     return videos
